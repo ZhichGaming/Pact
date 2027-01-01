@@ -1,81 +1,106 @@
 import { Client, TextChannel } from 'discord.js';
 import { getCalendarClient } from './googleAuth';
 import { CalendarEvent } from '../types/calendar';
-import { Config } from '../types';
-import fs from 'fs';
-import path from 'path';
 import { getDb } from '../database/db';
+import { dbGet, dbRun } from '../database/helpers';
 import { randomUUID } from 'crypto';
 import { logError } from '../utils/errorLogger';
+import { isFeatureEnabled } from '../utils/featureFlags';
+import { loadConfig } from '../utils/config';
+import { getNotionEvents } from './notionService';
+import { sendNotification } from './notificationService';
+import {
+  formatTimeInTimeZone,
+  getDateKeyInTimeZone,
+  getDayBoundsInTimeZone,
+  getUserTimeZone,
+} from '../utils/timezone';
 
 const CHECK_INTERVAL = 60 * 1000; // Check every minute
 const REMINDER_DELAY = 3; // Minutes after task start to send reminder
 const activeReminders = new Map<string, { timeout: NodeJS.Timeout; eventTime: number }>();
 const eventCache = new Map<string, { date: string; events: Map<string, any> }>(); // guildId-userId -> { date, events }
 const authErrorsNotified = new Set<string>(); // Track calendars with auth errors already notified
-let cachedClient: Client | null = null;
+let calendarCheckRunning = false;
 
-function setClient(client: Client): void {
-  cachedClient = client;
+function isPlaceholderCalendarId(value?: string | null): boolean {
+  if (!value) return true;
+
+  const normalized = value.trim().toLowerCase();
+  return normalized === ''
+    || normalized.includes('example')
+    || normalized.includes('placeholder')
+    || normalized.includes('voice_channel_id')
+    || normalized.includes('discord_user_id')
+    || normalized.includes('user1_')
+    || normalized.includes('calendar_id');
+}
+
+function shouldSkipCalendarConfig(guildConfig: any, calendarConfig: any): boolean {
+  if (!calendarConfig) {
+    return false;
+  }
+
+  return !guildConfig?.voiceChannelId
+    || isPlaceholderCalendarId(guildConfig.voiceChannelId)
+    || !calendarConfig?.calendarId
+    || isPlaceholderCalendarId(calendarConfig.calendarId)
+    || !calendarConfig?.userId
+    || isPlaceholderCalendarId(calendarConfig.userId);
 }
 
 // Removed notifyAdmin function - now using centralized errorLogger
 
-function loadConfig(): Config {
-  const configPath = path.join(__dirname, '..', '..', 'config.json');
-  try {
-    return JSON.parse(fs.readFileSync(configPath, 'utf-8'));
-  } catch (error) {
-    console.error('Error loading config.json:', error);
-    return { reminderDelayMinutes: 3, guilds: {} };
-  }
+async function fetchGoogleEvents(
+  calendarId: string,
+  start: Date,
+  end: Date
+): Promise<CalendarEvent[]> {
+  const calendar = await getCalendarClient();
+  const response = await calendar.events.list({
+    calendarId,
+    timeMin: start.toISOString(),
+    timeMax: end.toISOString(),
+    singleEvents: true,
+    orderBy: 'startTime',
+  });
+
+  return (response.data.items || [])
+    .filter((event: any) => event.id && event.start?.dateTime && event.end?.dateTime)
+    .map((event: any) => ({
+      id: event.id,
+      summary: event.summary || 'Untitled Event',
+      description: event.description || undefined,
+      start: new Date(event.start.dateTime),
+      end: new Date(event.end.dateTime),
+      userId: '',
+    }));
 }
 
 /**
- * Fetch upcoming events from a specific calendar
+ * Fetch upcoming events from a specific calendar (today in the user's timezone)
  */
-async function fetchCalendarEvents(calendarId: string): Promise<CalendarEvent[]> {
+async function fetchCalendarEvents(
+  calendarId: string,
+  userId: string,
+  guildId: string,
+  timeZone?: string
+): Promise<CalendarEvent[]> {
+  if (isPlaceholderCalendarId(calendarId)) {
+    return [];
+  }
+
   try {
-    const calendar = await getCalendarClient();
-    const now = new Date();
-    
-    // Only fetch today's events
-    const startOfDay = new Date(now);
-    startOfDay.setHours(0, 0, 0, 0);
-    const endOfDay = new Date(now);
-    endOfDay.setHours(23, 59, 59, 999);
-
-    const response = await calendar.events.list({
-      calendarId,
-      timeMin: startOfDay.toISOString(),
-      timeMax: endOfDay.toISOString(),
-      singleEvents: true,
-      orderBy: 'startTime',
-    });
-
-    if (!response.data || !response.data.items) {
-      return [];
-    }
-
-    const events = response.data.items || [];
-
-    return events
-      .filter((event: any) => event.start?.dateTime && event.end?.dateTime)
-      .map((event: any) => ({
-        id: event.id!,
-        summary: event.summary || 'Untitled Event',
-        description: event.description || undefined,
-        start: new Date(event.start!.dateTime!),
-        end: new Date(event.end!.dateTime!),
-        userId: '', // Will be set by caller
-      }));
+    const timezone = timeZone || await getUserTimeZone(userId, guildId);
+    const { start, end } = getDayBoundsInTimeZone(new Date(), timezone);
+    return await fetchGoogleEvents(calendarId, start, end);
   } catch (error: any) {
     // Only notify about auth errors once per calendar
     if (!authErrorsNotified.has(calendarId)) {
       authErrorsNotified.add(calendarId);
-      
+
       if (error?.response?.data?.error === 'invalid_grant') {
-        const errorMsg = `Google Calendar authentication failed for ${calendarId}: Token expired or revoked. Please re-authenticate using 'npm run setup-calendar'`;
+        const errorMsg = `Google Calendar authentication failed for ${calendarId}: Token expired or revoked. Please re-authenticate using 'npm run setup:calendar'`;
         await logError(errorMsg, 'Calendar Authentication', true);
       } else if (error?.code === 404) {
         const errorMsg = `Calendar not found: ${calendarId}. It may have been deleted.`;
@@ -100,15 +125,17 @@ function detectEventChanges(
   guildId: string,
   userId: string,
   oldEvents: Map<string, any>,
-  newEvents: CalendarEvent[]
+  newEvents: CalendarEvent[],
+  timeZone: string,
+  todayDateKey: string
 ): Array<{ eventId: string; eventTitle: string; changeType: string; oldValue: string; newValue: string }> {
   const changes: Array<{ eventId: string; eventTitle: string; changeType: string; oldValue: string; newValue: string }> = [];
   const newEventsMap = new Map(newEvents.map(e => [e.id, e]));
 
   // Check for deleted events
   for (const [eventId, oldEvent] of oldEvents.entries()) {
-    if (new Date(oldEvent.start).getDate() !== new Date().getDate()) {
-      // Skip events not from today
+    if (getDateKeyInTimeZone(new Date(oldEvent.start), timeZone) !== todayDateKey) {
+      // Skip events not from today (in the user's timezone)
       continue;
     }
 
@@ -206,30 +233,13 @@ async function sendJustificationRequest(
   changes: Array<{ eventId: string; eventTitle: string; changeType: string; oldValue: string; newValue: string }>
 ): Promise<void> {
   try {
-    const db = getDb();
-    
-    // Get user's personal channel
-    const userSettings: any = await new Promise((resolve, reject) => {
-      db.get(
-        'SELECT personal_channel_id FROM user_settings WHERE user_id = ? AND guild_id = ?',
-        [userId, guildId],
-        (err, row) => {
-          if (err) reject(err);
-          else resolve(row);
-        }
-      );
-    });
-
-    if (!userSettings?.personal_channel_id) {
-      console.log(`No personal channel configured for user ${userId}`);
+    if (!(await isFeatureEnabled(userId, 'calendarJustificationsEnabled'))) {
+      console.log(`⏭️ Skipped justification request for ${userId} in guild ${guildId} because calendar justifications are disabled.`);
       return;
     }
 
-    const guild = client.guilds.cache.get(guildId);
-    if (!guild) return;
-
-    const channel = guild.channels.cache.get(userSettings.personal_channel_id) as TextChannel;
-    if (!channel) return;
+    const db = getDb();
+    const timezone = await getUserTimeZone(userId, guildId);
 
     // Build change description
     const changeDesc = changes.map(c => {
@@ -238,28 +248,23 @@ async function sendJustificationRequest(
         case 'deleted': return `➖ Deleted: ${c.eventTitle}`;
         case 'title_changed': return `✏️ Renamed: ${c.oldValue} → ${c.newValue}`;
         case 'time_changed':
-          const oldT = new Date(c.oldValue).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
-          const newT = new Date(c.newValue).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+          const oldT = formatTimeInTimeZone(c.oldValue, timezone);
+          const newT = formatTimeInTimeZone(c.newValue, timezone);
           return `🕐 ${c.eventTitle}: ${oldT} → ${newT}`;
         default: return `• ${c.eventTitle}`;
       }
     }).slice(0, 3).join('\n');
 
-    const message = await channel.send(
-      `⚠️ <@${userId}> Calendar change detected!\n\n${changeDesc}${changes.length > 3 ? `\n_...and ${changes.length - 3} more_` : ''}\n\n📝 Please use \`/justify\` to explain why these changes were made.`
-    );
+    const sendContent = `⚠️ <@${userId}> Calendar change detected!\n\n${changeDesc}${changes.length > 3 ? `\n_...and ${changes.length - 3} more_` : ''}\n\n📝 Please use \`/justify\` to explain why these changes were made.`;
+    const { sent, message } = await sendNotification(client, guildId, userId, 'calendar', sendContent);
+    if (!sent || !message) return;
 
     // Store message ID for later editing
-    await new Promise<void>((resolve, reject) => {
-      db.run(
-        'UPDATE calendar_changes SET justification_message_id = ? WHERE change_group_id = ?',
-        [message.id, changeGroupId],
-        (err) => {
-          if (err) reject(err);
-          else resolve();
-        }
-      );
-    });
+    await dbRun(
+      db,
+      'UPDATE calendar_changes SET justification_message_id = ? WHERE change_group_id = ?',
+      [message.id, changeGroupId]
+    );
 
     console.log(`📨 Sent justification request to ${userId} for ${changes.length} change(s)`);
   } catch (error) {
@@ -270,14 +275,20 @@ async function sendJustificationRequest(
 /**
  * Check if user is in the designated voice channel
  */
-function isUserInVoiceChannel(client: Client, guildId: string, userId: string, channelId: string): boolean {
+async function isUserInVoiceChannel(client: Client, guildId: string, userId: string, channelId: string): Promise<boolean> {
   const guild = client.guilds.cache.get(guildId);
   if (!guild) return false;
 
-  const member = guild.members.cache.get(userId);
-  if (!member) return false;
+  let member = guild.members.cache.get(userId);
+  if (!member) {
+    try {
+      member = await guild.members.fetch(userId);
+    } catch {
+      return false;
+    }
+  }
 
-  return member.voice.channelId === channelId;
+  return member?.voice.channelId === channelId;
 }
 
 /**
@@ -290,50 +301,18 @@ async function sendReminder(
   event: CalendarEvent
 ): Promise<void> {
   try {
-    const guild = client.guilds.cache.get(guildId);
-    if (!guild) return;
-
     const config = loadConfig();
     const guildConfig = config.guilds[guildId];
     if (!guildConfig || !guildConfig.voiceChannelId) return;
 
-    const db = getDb();
-    
-    // Get user's personal channel
-    const userSettings: any = await new Promise((resolve, reject) => {
-      db.get(
-        'SELECT personal_channel_id FROM user_settings WHERE user_id = ? AND guild_id = ?',
-        [userId, guildId],
-        (err, row) => {
-          if (err) reject(err);
-          else resolve(row);
-        }
-      );
-    });
+    const reminderDelayMinutes = config.reminderDelayMinutes ?? REMINDER_DELAY;
+    const reminderText = `⚠️ <@${userId}> Reminder: Your task "${event.summary}" started ${reminderDelayMinutes} minutes ago! Please join <#${guildConfig.voiceChannelId}> to track your focus time.`;
 
-    let channel: TextChannel | undefined;
-    
-    if (userSettings?.personal_channel_id) {
-      // Use personal channel if configured
-      channel = guild.channels.cache.get(userSettings.personal_channel_id) as TextChannel;
-    }
-    
-    if (!channel) {
-      // Fall back to finding a general channel
-      channel = guild.channels.cache.find(
-        ch => ch.isTextBased() && ch.name.includes('general')
-      ) as TextChannel;
-    }
-
-    if (!channel) {
-      console.warn(`No suitable text channel found for user ${userId} in guild ${guildId}`);
+    const { sent } = await sendNotification(client, guildId, userId, 'calendar', reminderText);
+    if (!sent) {
+      console.warn(`No suitable notification destination found for user ${userId} in guild ${guildId}`);
       return;
     }
-
-    await channel.send(
-      `⚠️ <@${userId}> Reminder: Your task "${event.summary}" started ${REMINDER_DELAY} minutes ago! Please join <#${guildConfig.voiceChannelId}> to track your focus time.`
-    );
-    
     console.log(`📨 Sent reminder to ${userId} for event: ${event.summary}`);
   } catch (error) {
     console.error('Error sending reminder:', error);
@@ -348,7 +327,8 @@ function scheduleReminder(
   guildId: string,
   userId: string,
   event: CalendarEvent,
-  voiceChannelId: string
+  voiceChannelId: string,
+  reminderDelayMinutes: number
 ): void {
   const reminderKey = `${guildId}-${userId}-${event.id}`;
   const eventTime = new Date(event.start).getTime();
@@ -368,7 +348,7 @@ function scheduleReminder(
   }
 
   const reminderTime = new Date(event.start);
-  reminderTime.setMinutes(reminderTime.getMinutes() + REMINDER_DELAY);
+  reminderTime.setMinutes(reminderTime.getMinutes() + reminderDelayMinutes);
   
   const now = new Date();
   const delay = reminderTime.getTime() - now.getTime();
@@ -376,8 +356,14 @@ function scheduleReminder(
   // Only schedule if in the future
   if (delay > 0) {
     const timeout = setTimeout(async () => {
+      if (!(await isFeatureEnabled(userId, 'voiceReminderEnabled'))) {
+        console.log(`⏭️ Skipped reminder for ${userId} - voice reminder disabled.`);
+        activeReminders.delete(reminderKey);
+        return;
+      }
+
       // Check if user is already in voice channel - don't send reminder if they are
-      if (!isUserInVoiceChannel(client, guildId, userId, voiceChannelId)) {
+      if (!(await isUserInVoiceChannel(client, guildId, userId, voiceChannelId))) {
         await sendReminder(client, guildId, userId, event);
       } else {
         console.log(`⏭️  Skipped reminder for ${userId} - already in voice channel`);
@@ -394,19 +380,42 @@ function scheduleReminder(
  * Check all calendars for upcoming events
  */
 async function checkCalendars(client: Client): Promise<void> {
-  const config = loadConfig();
-  
-  for (const [guildId, guildConfig] of Object.entries(config.guilds)) {
-    if (!guildConfig.googleCalendar || !guildConfig.voiceChannelId) continue;
+  if (calendarCheckRunning) return;
+  calendarCheckRunning = true;
 
-    for (const [key, calendarConfig] of Object.entries(guildConfig.googleCalendar)) {
+  try {
+  const config = loadConfig();
+  const reminderDelayMinutes = config.reminderDelayMinutes ?? REMINDER_DELAY;
+
+  for (const [guildId, guildConfig] of Object.entries(config.guilds)) {
+    const notionUsers = new Set(
+      Object.values(guildConfig.notionCalendar ?? {})
+        .map(cal => cal.userId)
+        .filter(Boolean)
+    );
+
+    for (const [, calendarConfig] of Object.entries(guildConfig.googleCalendar ?? {})) {
+      if (shouldSkipCalendarConfig(guildConfig, calendarConfig) || notionUsers.has(calendarConfig.userId)) {
+        continue;
+      }
+
       try {
-        const events = await fetchCalendarEvents(calendarConfig.calendarId);
-        const cacheKey = `${guildId}-${calendarConfig.userId}`;
-        const today = new Date().toISOString().split('T')[0]; // YYYY-MM-DD
+        const timezone = await getUserTimeZone(calendarConfig.userId, guildId);
+        const events = await fetchCalendarEvents(calendarConfig.calendarId, calendarConfig.userId, guildId, timezone);
+        // Cache per calendar so users with multiple calendars don't get false
+        // "deleted" or "changed" events from comparing different calendars.
+        const cacheKey = `${guildId}-${calendarConfig.userId}-${calendarConfig.calendarId}`;
+        const today = getDateKeyInTimeZone(new Date(), timezone); // user's local YYYY-MM-DD
         
         // Get cached data
         const cachedData = eventCache.get(cacheKey);
+        const newlyDetectedEvents = !cachedData
+          ? events
+          : events.filter(event => !cachedData.events.has(event.id));
+
+        if (newlyDetectedEvents.length > 0) {
+          console.log(`🆕 Detected ${newlyDetectedEvents.length} new calendar event(s) for ${calendarConfig.userId}: ${newlyDetectedEvents.map(event => event.summary).join(', ')}`);
+        }
         
         // Check if this is a day transition (prevents false positives at midnight)
         if (cachedData && cachedData.date !== today) {
@@ -417,7 +426,7 @@ async function checkCalendars(client: Client): Promise<void> {
           console.log(`🆕 First fetch for ${calendarConfig.userId} - initializing cache`);
         } else if (cachedData.date === today && cachedData.events.size > 0) {
           // Same day comparison - check for actual changes
-          const changes = detectEventChanges(guildId, calendarConfig.userId, cachedData.events, events);
+          const changes = detectEventChanges(guildId, calendarConfig.userId, cachedData.events, events, timezone, today);
           if (changes.length > 0) {
             console.log(`📝 Detected ${changes.length} change(s) for ${calendarConfig.userId}: ${changes.map(c => c.changeType).join(', ')}`);
             
@@ -435,7 +444,11 @@ async function checkCalendars(client: Client): Promise<void> {
             }
             
             const changeGroupId = await logCalendarChanges(guildId, calendarConfig.userId, changes);
-            await sendJustificationRequest(client, guildId, calendarConfig.userId, changeGroupId, changes);
+            if (await isFeatureEnabled(calendarConfig.userId, 'calendarJustificationsEnabled')) {
+              await sendJustificationRequest(client, guildId, calendarConfig.userId, changeGroupId, changes);
+            } else {
+              console.log(`⏭️ Skipped justification request for ${calendarConfig.userId} because calendar justifications are disabled.`);
+            }
           }
         }
 
@@ -445,13 +458,40 @@ async function checkCalendars(client: Client): Promise<void> {
         
         for (const event of events) {
           event.userId = calendarConfig.userId;
-          scheduleReminder(client, guildId, calendarConfig.userId, event, guildConfig.voiceChannelId);
+          if (guildConfig.voiceChannelId) {
+            scheduleReminder(client, guildId, calendarConfig.userId, event, guildConfig.voiceChannelId, reminderDelayMinutes);
+          }
         }
       } catch (error: any) {
         // Already logged in fetchCalendarEvents, just continue
         continue;
       }
     }
+
+    if (!guildConfig.voiceChannelId) continue;
+    for (const [, notionConfig] of Object.entries(guildConfig.notionCalendar ?? {})) {
+      if (!notionConfig.databaseId || !notionConfig.userId) continue;
+      try {
+        const timezone = await getUserTimeZone(notionConfig.userId, guildId);
+        const { start, end } = getDayBoundsInTimeZone(new Date(), timezone);
+        const events = await getNotionEvents(notionConfig, start, end, timezone);
+        const cacheKey = `${guildId}-${notionConfig.userId}-notion-${notionConfig.databaseId}`;
+        const today = getDateKeyInTimeZone(new Date(), timezone);
+        eventCache.set(cacheKey, {
+          date: today,
+          events: new Map(events.map(e => [e.id, { summary: e.summary, start: e.start, end: e.end }])),
+        });
+        for (const event of events) {
+          event.userId = notionConfig.userId;
+          scheduleReminder(client, guildId, notionConfig.userId, event, guildConfig.voiceChannelId, reminderDelayMinutes);
+        }
+      } catch (error) {
+        console.error(`Error checking Notion calendar for user ${notionConfig.userId}:`, error);
+      }
+    }
+  }
+  } finally {
+    calendarCheckRunning = false;
   }
 }
 
@@ -460,20 +500,22 @@ async function checkCalendars(client: Client): Promise<void> {
  */
 export function startCalendarMonitoring(client: Client): void {
   console.log('📅 Calendar monitoring service started');
-  setClient(client);
-  
+
+  const runCheck = () => {
+    checkCalendars(client).catch(err => {
+      console.error('Error checking calendars:', err);
+    });
+  };
+
   // Initial check
   checkCalendars(client).catch(err => {
     console.error('Error in initial calendar check:', err);
     console.log('ℹ️  Calendar monitoring will continue. Make sure credentials.json and token.json are set up.');
   });
-  
+
   // Check every minute
-  setInterval(() => {
-    checkCalendars(client).catch(err => {
-      console.error('Error checking calendars:', err);
-    });
-  }, CHECK_INTERVAL);
+  const interval = setInterval(runCheck, CHECK_INTERVAL);
+  if (typeof interval.unref === 'function') interval.unref();
 }
 
 /**
@@ -484,28 +526,12 @@ export async function getCalendarEvents(
   startDate: Date,
   endDate: Date
 ): Promise<CalendarEvent[]> {
+  if (isPlaceholderCalendarId(calendarId)) {
+    return [];
+  }
+
   try {
-    const calendar = await getCalendarClient();
-
-    const response = await calendar.events.list({
-      calendarId,
-      timeMin: startDate.toISOString(),
-      timeMax: endDate.toISOString(),
-      singleEvents: true,
-      orderBy: 'startTime',
-    });
-
-    const events = response.data.items || [];
-    return events
-      .filter(event => event.start?.dateTime && event.end?.dateTime)
-      .map(event => ({
-        id: event.id!,
-        summary: event.summary || 'Untitled Event',
-        description: event.description || undefined,
-        start: new Date(event.start!.dateTime!),
-        end: new Date(event.end!.dateTime!),
-        userId: '',
-      }));
+    return await fetchGoogleEvents(calendarId, startDate, endDate);
   } catch (error) {
     console.error(`Error fetching calendar events:`, error);
     return [];

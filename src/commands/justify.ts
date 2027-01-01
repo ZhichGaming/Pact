@@ -1,5 +1,6 @@
-import { SlashCommandBuilder, ChatInputCommandInteraction, EmbedBuilder } from 'discord.js';
+import { SlashCommandBuilder, ChatInputCommandInteraction, EmbedBuilder, MessageFlags } from 'discord.js';
 import { getDb } from '../database/db';
+import { formatTimeInTimeZone, getUserTimeZone } from '../utils/timezone';
 
 export const data = new SlashCommandBuilder()
   .setName('justify')
@@ -14,11 +15,17 @@ export const data = new SlashCommandBuilder()
 
 export async function execute(interaction: ChatInputCommandInteraction): Promise<void> {
   try {
-    await interaction.deferReply({ ephemeral: true });
+    if (!interaction.guildId) {
+      await interaction.reply({ content: '❌ This command can only be used in a server.', flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
     const userId = interaction.user.id;
-    const guildId = interaction.guildId!;
+    const guildId = interaction.guildId;
     const reason = interaction.options.getString('reason', true);
+    const timezone = await getUserTimeZone(userId, guildId);
 
     const db = getDb();
 
@@ -65,8 +72,8 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
     // Update all changes in this group with the justification
     await new Promise<void>((resolve, reject) => {
       db.run(
-        'UPDATE calendar_changes SET justification = ? WHERE change_group_id = ?',
-        [reason, changeGroupId],
+        'UPDATE calendar_changes SET justification = ? WHERE change_group_id = ? AND user_id = ? AND guild_id = ?',
+        [reason, changeGroupId, userId, guildId],
         (err) => {
           if (err) reject(err);
           else resolve();
@@ -80,8 +87,8 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
         // Get user's personal channel
         const userSettings: any = await new Promise((resolve, reject) => {
           db.get(
-            'SELECT personal_channel_id FROM user_settings WHERE user_id = ? AND guild_id = ?',
-            [userId, guildId],
+            'SELECT personal_channel_id FROM user_settings WHERE user_id = ?',
+            [userId],
             (err, row) => {
               if (err) reject(err);
               else resolve(row);
@@ -117,8 +124,8 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
                   case 'deleted': return `➖ Deleted: ${c.event_title}`;
                   case 'title_changed': return `✏️ Renamed: ${c.old_value} → ${c.new_value}`;
                   case 'time_changed':
-                    const oldT = new Date(c.old_value).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
-                    const newT = new Date(c.new_value).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+                    const oldT = formatTimeInTimeZone(c.old_value, timezone);
+                    const newT = formatTimeInTimeZone(c.new_value, timezone);
                     return `🕐 ${c.event_title}: ${oldT} → ${newT}`;
                   default: return `• ${c.event_title}`;
                 }
@@ -175,8 +182,8 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
             desc = `✏️ Renamed: ${c.old_value} → ${c.new_value}`;
             break;
           case 'time_changed':
-            const oldTime = new Date(c.old_value).toLocaleString('en-US', { hour: '2-digit', minute: '2-digit' });
-            const newTime = new Date(c.new_value).toLocaleString('en-US', { hour: '2-digit', minute: '2-digit' });
+            const oldTime = formatTimeInTimeZone(c.old_value, timezone);
+            const newTime = formatTimeInTimeZone(c.new_value, timezone);
             desc = `🕐 ${c.event_title}: ${oldTime} → ${newTime}`;
             break;
         }
@@ -203,7 +210,7 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
     } else {
       await interaction.reply({
         content: '❌ An error occurred while recording your justification.',
-        ephemeral: true,
+        flags: MessageFlags.Ephemeral,
       });
     }
   }

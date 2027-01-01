@@ -1,31 +1,18 @@
-import { CommandInteraction, SlashCommandBuilder, PermissionFlagsBits } from 'discord.js';
-import { logError } from '../utils/errorLogger';
+import { ChatInputCommandInteraction, PermissionFlagsBits, SlashCommandBuilder, MessageFlags } from 'discord.js';
+import { shutdownGracefully } from '../utils/lifecycle';
 
 export const data = new SlashCommandBuilder()
   .setName('shutdown')
-  .setDescription('Gracefully shutdown the bot (Admin only)')
+  .setDescription('Gracefully shut down the bot')
   .setDefaultMemberPermissions(PermissionFlagsBits.Administrator);
 
-export async function execute(interaction: CommandInteraction): Promise<void> {
+export async function execute(interaction: ChatInputCommandInteraction): Promise<void> {
   try {
-    await interaction.reply({
-      content: '🛑 Shutting down bot... Goodbye! 👋',
-      ephemeral: true,
-    });
-
-    console.log(`🛑 Shutdown command issued by ${interaction.user.tag}`);
-    
-    // Give time for the reply to send
-    setTimeout(() => {
-      process.exit(0);
-    }, 1000);
+    await interaction.reply({ content: '🛑 Shutting down bot... Goodbye! 👋', flags: MessageFlags.Ephemeral });
   } catch (error) {
-    await logError(error as Error, 'Shutdown Command');
-    if (!interaction.replied) {
-      await interaction.reply({
-        content: '❌ An error occurred while shutting down.',
-        ephemeral: true,
-      });
-    }
+    // Still shut down even if Discord could not deliver the acknowledgement.
+    console.warn('Could not reply to /shutdown interaction:', error);
   }
+  console.log(`🛑 Shutdown command issued by ${interaction.user.tag}`);
+  setTimeout(() => void shutdownGracefully('shutdown command'), 1000);
 }

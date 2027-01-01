@@ -1,145 +1,118 @@
-import { Events, VoiceState, TextChannel } from 'discord.js';
-import { logSessionStart as dbLogSessionStart, logSessionEnd, getActiveBreak, logBreakEnd, getActiveSession } from '../database/queries';
-import { logSessionStart, scheduleSessionTimeout } from '../services/sessionService';
-import { findCurrentOrUpcomingTask } from '../utils/taskUtils';
-import { Config } from '../types';
-import fs from 'fs';
-import path from 'path';
-
-function loadConfig(): Config {
-  const configPath = path.join(__dirname, '..', '..', 'config.json');
-  try {
-    return JSON.parse(fs.readFileSync(configPath, 'utf-8'));
-  } catch (error) {
-    console.error('Error loading config.json:', error);
-    return { reminderDelayMinutes: 3, guilds: {} };
-  }
-}
+import { Events, VoiceState, Client } from 'discord.js';
+import {
+  logSessionStart as dbLogSessionStart,
+  getActiveBreak,
+  logBreakEnd,
+  getActiveSession,
+} from '../database/queries';
+import {
+  logSessionStart,
+  scheduleSessionTimeout,
+  cancelSessionTimeout,
+  cancelBreakTimeout,
+  clearBreakStatus,
+  promptPreviousTimeoutReview,
+  refreshBreakReminder,
+} from '../services/sessionService';
+import { findTaskForNewSession } from '../utils/taskUtils';
+import { loadConfig } from '../utils/config';
+import { getDb } from '../database/db';
+import { dbRun } from '../database/helpers';
+import { resolveDisplayName } from '../utils/userNames';
+import {
+  handleVoiceJoinForHeartCoherence,
+  handleVoiceLeaveForHeartCoherence,
+  requireEnvPhotoOnSessionStart,
+} from '../services/prebuiltHabitService';
 
 export const name = Events.VoiceStateUpdate;
+
+async function handleJoinedFocusChannel(
+  client: Client,
+  guildId: string,
+  userId: string,
+  userName: string
+): Promise<void> {
+  const existingSession = await getActiveSession(userId);
+
+  if (existingSession) {
+    cancelSessionTimeout(guildId, userId);
+    console.log(`🔄 ${userName} rejoined existing session`);
+  } else {
+    const sessionId = await dbLogSessionStart(userId, userName);
+    await dbRun(getDb(), 'UPDATE sessions SET guild_id = ? WHERE id = ?', [guildId, sessionId]);
+    console.log(`✅ ${userName} joined focus session`);
+
+    // Auto-associate with a current/upcoming task, or fall back to the most
+    // recent unfinished task from earlier today (which counts as late).
+    const task = await findTaskForNewSession(guildId, userId);
+    if (task) {
+      await dbRun(
+        getDb(),
+        'UPDATE sessions SET task_id = ?, task_name = ?, task_start_time = ? WHERE id = ?',
+        [task.id, task.name, task.startTime, sessionId]
+      );
+      console.log(`📋 Auto-linked session to task: ${task.name}${task.fromUnfinished ? ' (unfinished/late)' : ''}`);
+    }
+
+    await logSessionStart(client, guildId, userId, userName, sessionId);
+    await refreshBreakReminder(client, guildId, userId);
+    await promptPreviousTimeoutReview(client, guildId, userId, sessionId);
+    await requireEnvPhotoOnSessionStart(client, guildId, userId);
+  }
+
+  // Check if they're returning from a break
+  const activeBreak = await getActiveBreak(userId);
+  if (activeBreak) {
+    const breakEndTime = new Date(activeBreak.start_time);
+    breakEndTime.setMinutes(breakEndTime.getMinutes() + activeBreak.break_duration_minutes);
+
+    const returnedOnTime = new Date() <= new Date(breakEndTime.getTime() + 5 * 60 * 1000);
+    await logBreakEnd(userId, returnedOnTime);
+
+    cancelBreakTimeout(guildId, userId);
+    await clearBreakStatus(client, guildId, userId);
+  }
+}
 
 export async function execute(oldState: VoiceState, newState: VoiceState): Promise<void> {
   try {
     if (!newState.guild) return;
 
-    const config = loadConfig();
-    const guildConfig = config.guilds[newState.guild.id];
-    
-    // Skip if guild not configured
+    const guildConfig = loadConfig().guilds[newState.guild.id];
+    const userId = newState.id;
+
+    // Heart coherence habit: any voice channel matching the configured channel.
+    if (newState.channelId && oldState.channelId !== newState.channelId) {
+      await handleVoiceJoinForHeartCoherence(newState.client, newState.guild.id, userId, newState.channelId);
+    }
+    if (oldState.channelId && oldState.channelId !== newState.channelId) {
+      handleVoiceLeaveForHeartCoherence(userId, oldState.channelId);
+    }
+
     if (!guildConfig || !guildConfig.voiceChannelId) return;
 
-    const userId = newState.id;
-    const userName = newState.member?.user.username || 'Unknown';
     const targetChannelId = guildConfig.voiceChannelId;
+    const guildId = newState.guild.id;
+    const userName =
+      newState.member?.displayName ||
+      (await resolveDisplayName(newState.client, guildId, userId));
 
-    // Debug logging
     console.log(`[VOICE] ${userName}: oldChannel=${oldState.channelId} -> newChannel=${newState.channelId}, target=${targetChannelId}`);
 
-    // User joined the target voice channel
-    if (!oldState.channelId && newState.channelId === targetChannelId) {
-      // Check if they have an active session (rejoining within timeout period)
-      const existingSession = await getActiveSession(userId);
-      
-      if (existingSession) {
-        // Rejoining existing session - cancel timeout
-        const { cancelSessionTimeout } = require('../services/sessionService');
-        cancelSessionTimeout(newState.guild.id, userId);
-        console.log(`🔄 ${userName} rejoined existing session`);
-      } else {
-        // New session
-        const sessionId = await dbLogSessionStart(userId, userName);
-        console.log(`✅ ${userName} joined focus session`);
-        
-        // Try to auto-associate with current or upcoming calendar task
-        const task = await findCurrentOrUpcomingTask(newState.guild.id, userId);
-        if (task) {
-          const { getDb } = require('../database/db');
-          const db = getDb();
-          await new Promise((resolve, reject) => {
-            db.run(
-              'UPDATE sessions SET task_id = ?, task_name = ?, task_start_time = ? WHERE id = ?',
-              [task.id, task.name, task.startTime, sessionId],
-              (err: Error) => {
-                if (err) reject(err);
-                else resolve(null);
-              }
-            );
-          });
-          console.log(`📋 Auto-linked session to task: ${task.name}`);
-        }
-        
-        // Log to channel
-        await logSessionStart(newState.client, newState.guild.id, userId, userName, sessionId);
-      }
-
-      // Check if they're returning from a break
-      const activeBreak = await getActiveBreak(userId);
-      if (activeBreak) {
-        const breakEndTime = new Date(activeBreak.start_time);
-        breakEndTime.setMinutes(breakEndTime.getMinutes() + activeBreak.break_duration_minutes);
-
-        const now = new Date();
-        const returnedOnTime = now <= new Date(breakEndTime.getTime() + 5 * 60 * 1000); // 5 min grace period
-
-        await logBreakEnd(userId, returnedOnTime);
-
-        // Cancel break timers since user returned
-        const { cancelBreakTimeout, clearBreakStatus } = require('../services/sessionService');
-        cancelBreakTimeout(newState.guild.id, userId);
-        await clearBreakStatus(newState.client, newState.guild.id, userId);
-
-        // No late message - either they're on time (within 5 min) or session will timeout
-      }
+    // Joined the target channel (from no channel or from another channel)
+    if (newState.channelId === targetChannelId && oldState.channelId !== targetChannelId) {
+      await handleJoinedFocusChannel(newState.client, guildId, userId, userName);
+      return;
     }
 
-    // User left the target voice channel
-    if (oldState.channelId === targetChannelId && !newState.channelId) {
+    // Left the target channel (disconnected or switched to another channel)
+    if (oldState.channelId === targetChannelId && newState.channelId !== targetChannelId) {
       console.log(`📤 ${userName} left focus session`);
-      
-      // Check if they're on break - don't schedule timeout if on break
+
       const activeBreak = await getActiveBreak(userId);
       if (!activeBreak) {
-        // Only schedule timeout if not on break
-        scheduleSessionTimeout(newState.client, newState.guild.id, userId, userName);
-      }
-    }
-
-    // User switched from target channel to another channel
-    if (
-      oldState.channelId === targetChannelId &&
-      newState.channelId &&
-      newState.channelId !== targetChannelId
-    ) {
-      console.log(`🔄 ${userName} switched from focus session`);
-      
-      // Check if they're on break
-      const activeBreak = await getActiveBreak(userId);
-      if (!activeBreak) {
-        scheduleSessionTimeout(newState.client, newState.guild.id, userId, userName);
-      }
-    }
-
-    // User switched from another channel to target channel
-    if (
-      oldState.channelId &&
-      oldState.channelId !== targetChannelId &&
-      newState.channelId === targetChannelId
-    ) {
-      // Check if they have an active session
-      const existingSession = await getActiveSession(userId);
-      
-      if (existingSession) {
-        // Rejoining existing session
-        const { cancelSessionTimeout } = require('../services/sessionService');
-        cancelSessionTimeout(newState.guild.id, userId);
-        console.log(`🔄 ${userName} switched back to existing session`);
-      } else {
-        // New session
-        const sessionId = await dbLogSessionStart(userId, userName);
-        console.log(`🔄 ${userName} switched to focus session`);
-        
-        // Log to channel
-        await logSessionStart(newState.client, newState.guild.id, userId, userName, sessionId);
+        scheduleSessionTimeout(newState.client, guildId, userId, userName);
       }
     }
   } catch (error) {

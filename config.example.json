@@ -1,11 +1,32 @@
 {
   "reminderDelayMinutes": 3,
+  "sessionPolicy": {
+    "minMinutes": 10,
+    "maxMinutes": 300
+  },
+  "ai": {
+    "enabled": true,
+    "model": "nvidia/nemotron-3.5-super-vl:free",
+    "decisionModel": "perplexity/pplx-decider-v1.3:free",
+    "fallbackModel": "particle-ai/particle-1:free",
+    "decisionFallbackModel": "langchain/raven-1:free",
+    "historyLimit": 10,
+    "followUpMessages": 10,
+    "reasoning": "medium"
+  },
   "guilds": {
     "EXAMPLE_GUILD_ID": {
       "voiceChannelId": "VOICE_CHANNEL_ID",
+      "logChannelId": "LOG_CHANNEL_ID",
       "googleCalendar": {
         "user1": {
           "calendarId": "user1_calendar_id@group.calendar.google.com",
+          "userId": "DISCORD_USER_ID_1"
+        }
+      },
+      "notionCalendar": {
+        "user1": {
+          "databaseId": "32_HEX_NOTION_DATABASE_ID",
           "userId": "DISCORD_USER_ID_1"
         }
       }

@@ -17,15 +17,22 @@ const sentErrors = new Set<string>(); // Track recently sent errors to prevent s
 /**
  * Initialize error logger with bot client and admin user ID
  */
-export function initErrorLogger(client: Client, adminId: string): void {
+export function initErrorLogger(client: Client, adminId?: string): void {
   cachedClient = client;
-  adminUserId = adminId;
+  adminUserId = adminId ?? null;
   
   // Ensure logs directory exists
   const logsDir = path.dirname(errorLogPath);
   if (!fs.existsSync(logsDir)) {
     fs.mkdirSync(logsDir, { recursive: true });
   }
+}
+
+/**
+ * Update the admin user who receives error DMs without restarting the bot.
+ */
+export function setErrorLoggerAdmin(adminId?: string): void {
+  adminUserId = adminId ?? null;
 }
 
 /**
@@ -36,6 +43,12 @@ export async function logError(
   context: string,
   dmAdmin: boolean = true
 ): Promise<void> {
+  // Expired/acknowledged interactions are a Discord timing artifact, not a bug.
+  const errorCode = (error as any)?.code ?? (error as any)?.rawError?.code;
+  if (errorCode === 10062 || errorCode === 40060) {
+    console.warn(`Ignored expired interaction error (${context}): ${error instanceof Error ? error.message : error}`);
+    return;
+  }
   const timestamp = new Date().toISOString();
   const errorMessage = error instanceof Error ? error.message : error;
   const stack = error instanceof Error ? error.stack : undefined;

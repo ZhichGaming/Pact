@@ -1,10 +1,12 @@
-import { Client, GatewayIntentBits, Collection } from 'discord.js';
+import { Client, GatewayIntentBits, Collection, Partials } from 'discord.js';
 import fs from 'fs';
 import path from 'path';
 import dotenv from 'dotenv';
 import { initDatabase } from './database/db';
 import { startCalendarMonitoring } from './services/calendarService';
 import { initErrorLogger, logError } from './utils/errorLogger';
+import { loadConfig } from './utils/config';
+import { registerShutdownClient, shutdownGracefully } from './utils/lifecycle';
 
 dotenv.config();
 
@@ -26,11 +28,14 @@ const client = new Client({
     GatewayIntentBits.GuildVoiceStates,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
-    GatewayIntentBits.GuildMembers, // Required for member.voice.channelId
+    GatewayIntentBits.GuildMembers, // Required for member.voice.channelId and server member info
+    GatewayIntentBits.DirectMessages, // Required for DM notifications and DM interactions
   ],
+  partials: [Partials.Channel, Partials.Message],
 }) as ExtendedClient;
 
 client.commands = new Collection();
+registerShutdownClient(client);
 
 // Load commands
 const commandsPath = path.join(__dirname, 'commands');
@@ -64,34 +69,53 @@ for (const file of eventFiles) {
 initDatabase();
 
 // Load config for admin user ID
-const configPath = path.join(__dirname, '..', 'config.json');
-let adminUserId: string | undefined;
-try {
-  const config = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
-  adminUserId = config.adminUserId;
-} catch (error) {
-  console.error('❌ Error loading config.json:', error);
-}
+const adminUserId = loadConfig().adminUserId;
 
 // Start calendar monitoring and daily summaries when ready
 client.once('ready', () => {
   console.log('✅ Bot is ready!');
   
-  // Initialize error logger
-  if (adminUserId) {
-    initErrorLogger(client, adminUserId);
-    console.log('✅ Error logger initialized');
-  }
+  // Initialize error logger (admin user is optional and can be changed later)
+  initErrorLogger(client, adminUserId);
+  console.log(adminUserId ? '✅ Error logger initialized' : 'ℹ️ Error logger initialized (no admin user set)');
   
   // Set cached client for session service
-  const { setCachedClient } = require('./services/sessionService');
+  const { setCachedClient, startSessionMaintenance } = require('./services/sessionService');
   setCachedClient(client);
-  
+
+  // Purge invalid (too short / too long) sessions now and every 15 minutes
+  startSessionMaintenance();
+
+  const { restoreSessionTimers } = require('./services/sessionService');
+  restoreSessionTimers(client).catch((err: unknown) => console.error('Error restoring session timers:', err));
+
   startCalendarMonitoring(client);
   
   const { startDailySummaryScheduler } = require('./services/summaryService');
   startDailySummaryScheduler(client);
+
+  const { startNoteScheduler } = require('./services/noteService');
+  startNoteScheduler(client);
+
+  const { startAccountabilityScheduler } = require('./services/accountabilityService');
+  startAccountabilityScheduler(client);
+
+  const { startHabitScheduler } = require('./services/customHabitService');
+  startHabitScheduler(client);
+
+  const { startPrebuiltHabitScheduler } = require('./services/prebuiltHabitService');
+  startPrebuiltHabitScheduler(client);
+
+  const { startProductivityReviewScheduler } = require('./services/productivityReviewService');
+  startProductivityReviewScheduler(client);
+
+  const { startSelfRegulationScheduler } = require('./services/selfRegulationService');
+  startSelfRegulationScheduler(client);
 });
+
+// Handle process signals with cleanup
+process.on('SIGINT', () => void shutdownGracefully('SIGINT'));
+process.on('SIGTERM', () => void shutdownGracefully('SIGTERM'));
 
 // Handle network errors gracefully
 client.on('error', async (error) => {
@@ -105,7 +129,7 @@ process.on('unhandledRejection', async (error: Error) => {
 process.on('uncaughtException', async (error: Error) => {
   await logError(error, 'Uncaught Exception', true);
   // Give time for error to be logged and sent
-  setTimeout(() => process.exit(1), 2000);
+  setTimeout(() => void shutdownGracefully('uncaught exception', 1), 2000);
 });
 
 // Login with error handling

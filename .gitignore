@@ -13,3 +13,24 @@ dist/
 # Google Calendar credentials
 credentials.json
 token.json
+
+# Logs
+logs/
+
+# SQLite WAL sidecar files
+*.sqlite-wal
+*.sqlite-shm
+
+# Search/context exclusion (token efficiency)
+*.min.js
+*.min.css
+*.map
+coverage/
+build/
+.nyc_output/
+.next/
+.cache/
+*.tsbuildinfo
+
+# Session handoff note (local only)
+HANDOFF.md

@@ -1,93 +1,29 @@
-import {
-  SlashCommandBuilder,
-  ChatInputCommandInteraction,
-  AttachmentBuilder,
-} from 'discord.js';
-import { completeSession, cancelSessionTimeout } from '../services/sessionService';
-import { getActiveSession } from '../database/queries';
+import { ChatInputCommandInteraction, SlashCommandBuilder, MessageFlags } from 'discord.js';
+import { handleFinish } from '../services/sessionView';
+import { getInteractionDisplayName } from '../utils/userNames';
+import { logError } from '../utils/errorLogger';
 
 export const data = new SlashCommandBuilder()
   .setName('finish')
-  .setDescription('Mark your current focus session as finished')
-  .addAttachmentOption(option =>
-    option
-      .setName('image')
-      .setDescription('Screenshot or image of your completed work')
-      .setRequired(false)
+  .setDescription('Mark your active focus session as completed')
+  .addAttachmentOption(opt =>
+    opt.setName('image').setDescription('Optional proof screenshot of your completed work').setRequired(false)
   );
 
 export async function execute(interaction: ChatInputCommandInteraction): Promise<void> {
   try {
-    // Defer reply immediately to prevent timeout
-    await interaction.deferReply({ ephemeral: false });
-
     if (!interaction.guildId) {
-      await interaction.editReply({
-        content: '❌ This command can only be used in a server!',
-      });
+      await interaction.reply({ content: '❌ This command can only be used in a server.', flags: MessageFlags.Ephemeral });
       return;
     }
-
-    const userId = interaction.user.id;
-    const userName = interaction.user.username;
-
-    // Check if user has an active session
-    const activeSession = await getActiveSession(userId);
-
-    if (!activeSession) {
-      await interaction.editReply({
-        content: '❌ You don\'t have an active focus session to finish.',
-      });
-      return;
-    }
-
-    const attachment = interaction.options.getAttachment('image');
-    let imageUrl: string | undefined;
-
-    if (attachment) {
-      // Validate it's an image
-      if (!attachment.contentType?.startsWith('image/')) {
-        await interaction.editReply({
-          content: '❌ Please upload a valid image file.',
-        });
-        return;
-      }
-      imageUrl = attachment.url;
-    }
-
-    // Cancel any pending timeouts
-    cancelSessionTimeout(interaction.guildId, userId);
-
-    // Complete the session
-    await completeSession(
-      interaction.client,
-      interaction.guildId,
-      userId,
-      userName,
-      'finished',
-      imageUrl
-    );
-
-    const duration = Math.floor((Date.now() - new Date(activeSession.join_time).getTime()) / (1000 * 60));
-    const hours = Math.floor(duration / 60);
-    const minutes = duration % 60;
-    const durationText = hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`;
-
-    await interaction.editReply({
-      content: `✅ Great work! Your focus session of **${durationText}** has been marked as completed.${imageUrl ? '\n📸 Progress screenshot saved!' : ''}`,
-    });
-
+    await handleFinish(interaction, interaction.guildId, interaction.user.id, getInteractionDisplayName(interaction));
   } catch (error) {
-    console.error('Error executing finish command:', error);
-    if (!interaction.replied && !interaction.deferred) {
-      await interaction.reply({
-        content: '❌ An error occurred while finishing your session.',
-        ephemeral: true,
-      });
+    console.error('Error in /finish command:', error);
+    await logError(error instanceof Error ? error : new Error(String(error)), 'Finish Command', false);
+    if (interaction.replied || interaction.deferred) {
+      await interaction.editReply({ content: '❌ An error occurred while finishing your session.' }).catch(() => undefined);
     } else {
-      await interaction.editReply({
-        content: '❌ An error occurred while finishing your session.',
-      });
+      await interaction.reply({ content: '❌ An error occurred while finishing your session.', flags: MessageFlags.Ephemeral }).catch(() => undefined);
     }
   }
 }

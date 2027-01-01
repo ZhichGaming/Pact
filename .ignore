@@ -1,0 +1,38 @@
+node_modules/
+.env
+*.log
+.DS_Store
+database.sqlite
+credentials.json
+token.json
+config.json
+dist/
+*.js.map
+*.d.ts
+
+# Google Calendar credentials
+credentials.json
+token.json
+
+# Logs
+logs/
+
+# SQLite WAL sidecar files
+*.sqlite-wal
+*.sqlite-shm
+
+# Search/context exclusion (token efficiency)
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+npm-shrinkwrap.json
+Cargo.lock
+*.min.js
+*.min.css
+*.map
+coverage/
+build/
+.nyc_output/
+.next/
+.cache/
+*.tsbuildinfo

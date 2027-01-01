@@ -1,7 +1,29 @@
-import { Events, Interaction, ActionRowBuilder, StringSelectMenuBuilder } from 'discord.js';
-import { handleBreakSelection } from '../services/breakService';
-import { completeSession, cancelSessionTimeout } from '../services/sessionService';
+import {
+  Events,
+  Interaction,
+  ActionRowBuilder,
+  StringSelectMenuBuilder,
+  ButtonInteraction,
+  EmbedBuilder,
+  MessageFlags,
+} from 'discord.js';
+import { handleBreakSelection, startBreak } from '../services/breakService';
+import { completeSession, cancelSessionTimeout, handleTimeoutReviewButton, updateSessionLogMessage } from '../services/sessionService';
 import { getDb } from '../database/db';
+import { dbGet, dbRun } from '../database/helpers';
+import { handleStatsPageButton } from '../commands/stats';
+import { handlePrioritizationButton, handlePrioritizationSelect } from '../services/prebuiltHabitService';
+import { handleStatusPageButton } from '../commands/status';
+import { handleConfigButton, handleConfigModal } from '../commands/config';
+import { handleSettingsButton, handleSettingsModal, handleSettingsSelectMenu } from '../commands/settings';
+import { handleHabitsButton, handleHabitsModal } from '../commands/habits';
+import { handleNotesButton, handleNotesModal } from '../commands/notes';
+import { handleNoteButton } from '../services/noteService';
+import { handleAccountabilityButton } from '../services/accountabilityService';
+import { formatTimeInTimeZone, getUserTimeZone } from '../utils/timezone';
+import { getInteractionDisplayName } from '../utils/userNames';
+import { handleWeeklyPlanButton, handleWeeklyPlanModal } from '../services/selfRegulationService';
+import { isExpiredInteractionError, safeErrorReply } from '../utils/interactionResponses';
 
 export const name = Events.InteractionCreate;
 
@@ -18,160 +40,176 @@ export async function execute(interaction: Interaction): Promise<void> {
       await command.execute(interaction);
     } catch (error) {
       console.error(`Error executing ${interaction.commandName}:`, error);
-      const errorMessage = {
-        content: 'There was an error while executing this command!',
-        ephemeral: true,
-      };
-
-      if (interaction.replied || interaction.deferred) {
-        await interaction.followUp(errorMessage);
-      } else {
-        await interaction.reply(errorMessage);
+      if (!isExpiredInteractionError(error)) {
+        await safeErrorReply(interaction, 'There was an error while executing this command!');
       }
     }
-  } else if (interaction.isStringSelectMenu()) {
-    // Handle break duration selection
-    if (interaction.customId === 'break_duration') {
-      await handleBreakSelection(interaction);
-    } else if (interaction.customId === 'select_task') {
-      await handleTaskSelection(interaction);
+    return;
+  }
+
+  if (interaction.isAutocomplete()) {
+    const command = (interaction.client as any).commands.get(interaction.commandName);
+    if (command?.autocomplete) {
+      try {
+        await command.autocomplete(interaction);
+      } catch (error) {
+        console.error(`Error in ${interaction.commandName} autocomplete:`, error);
+      }
     }
-  } else if (interaction.isModalSubmit()) {
-    // Handle custom break modal
-    if (interaction.customId === 'custom_break_modal') {
-      await handleCustomBreakModal(interaction);
+    return;
+  }
+
+  try {
+    if (interaction.isStringSelectMenu()) {
+      if (interaction.customId === 'break_duration') {
+        await handleBreakSelection(interaction);
+      } else if (interaction.customId === 'select_task') {
+        await handleTaskSelection(interaction);
+      } else if (interaction.customId === 'settings_flags_select' || interaction.customId === 'settings_prebuilt_select') {
+        await handleSettingsSelectMenu(interaction);
+      } else if (interaction.customId.startsWith('prioritize_task:')) {
+        await handlePrioritizationSelect(interaction);
+      }
+    } else if (interaction.isModalSubmit()) {
+      if (interaction.customId === 'custom_break_modal') {
+        await handleCustomBreakModal(interaction);
+      } else if (interaction.customId.startsWith('weekly_plan_modal:')) {
+        await handleWeeklyPlanModal(interaction);
+      } else if (interaction.customId.startsWith('config_')) {
+        await handleConfigModal(interaction);
+      } else if (interaction.customId.startsWith('settings_')) {
+        await handleSettingsModal(interaction);
+      } else if (interaction.customId.startsWith('habits_')) {
+        await handleHabitsModal(interaction);
+      } else if (interaction.customId.startsWith('notes_')) {
+        await handleNotesModal(interaction);
+      }
+    } else if (interaction.isButton()) {
+      if (interaction.customId.startsWith('prioritize_none:')) {
+        await handlePrioritizationButton(interaction);
+      } else if (interaction.customId.startsWith('timeout_review:')) {
+        await handleTimeoutReviewButton(interaction);
+      } else if (interaction.customId.startsWith('session_')) {
+        await handleSessionButton(interaction);
+      } else if (interaction.customId.startsWith('status_')) {
+        await handleStatusPageButton(interaction);
+      } else if (interaction.customId.startsWith('config_')) {
+        await handleConfigButton(interaction);
+      } else if (interaction.customId.startsWith('settings_')) {
+        await handleSettingsButton(interaction);
+      } else if (interaction.customId.startsWith('habits_')) {
+        await handleHabitsButton(interaction);
+      } else if (interaction.customId.startsWith('notes_')) {
+        await handleNotesButton(interaction);
+      } else if (interaction.customId.startsWith('stats:')) {
+        await handleStatsPageButton(interaction);
+      } else if (interaction.customId.startsWith('note:')) {
+        await handleNoteButton(interaction);
+      } else if (interaction.customId.startsWith('acct:')) {
+        await handleAccountabilityButton(interaction);
+      } else if (interaction.customId.startsWith('weekly_plan:')) {
+        await handleWeeklyPlanButton(interaction);
+      }
     }
-  } else if (interaction.isButton()) {
-    // Handle session completion buttons
-    if (interaction.customId.startsWith('session_')) {
-      await handleSessionButton(interaction);
+  } catch (error) {
+    console.error('Error handling interaction component:', error);
+    if (!isExpiredInteractionError(error)) {
+      await safeErrorReply(interaction, '❌ Something went wrong while handling that action.');
     }
   }
 }
 
-async function handleSessionButton(interaction: any): Promise<void> {
+async function handleSessionButton(interaction: ButtonInteraction): Promise<void> {
   try {
-    if (!interaction.guildId) return;
-
     // Defer reply immediately to prevent timeout (Discord requires response within 3 seconds)
-    await interaction.deferReply({ ephemeral: false });
+    await interaction.deferReply();
 
     const [, action, sessionIdStr] = interaction.customId.split('_');
-    const sessionId = parseInt(sessionIdStr);
+    const sessionId = parseInt(sessionIdStr, 10);
 
-    // Get session from database
     const db = getDb();
-    const session: any = await new Promise((resolve, reject) => {
-      db.get('SELECT * FROM sessions WHERE id = ?', [sessionId], (err, row) => {
-        if (err) reject(err);
-        else resolve(row);
-      });
-    });
+    const session = await dbGet<any>(db, 'SELECT * FROM sessions WHERE id = ?', [sessionId]);
 
     if (!session) {
-      await interaction.editReply({
-        content: '❌ Session not found.',
-      });
+      await interaction.editReply({ content: '❌ Session not found.' });
       return;
     }
 
-    // Verify it's the same user
+    const guildId = session.guild_id || interaction.guildId || 'dm';
+
     if (session.user_id !== interaction.user.id) {
-      await interaction.editReply({
-        content: '❌ This is not your session!',
-      });
+      await interaction.editReply({ content: '❌ This is not your session!' });
       return;
     }
 
-    // Check if already completed
     if (session.leave_time) {
-      await interaction.editReply({
-        content: '❌ This session has already ended.',
-      });
+      await interaction.editReply({ content: '❌ This session has already ended.' });
       return;
     }
 
-    // Cancel timeouts
-    cancelSessionTimeout(interaction.guildId, interaction.user.id);
+    cancelSessionTimeout(guildId, interaction.user.id);
 
-    // Handle different actions
     if (action === 'finish') {
-      await completeSession(
+      const result = await completeSession(
         interaction.client,
-        interaction.guildId,
+        guildId,
         interaction.user.id,
-        interaction.user.username,
+        getInteractionDisplayName(interaction),
         'finished'
       );
       await interaction.editReply({
-        content: '✅ Session marked as completed! Use `/upload` to add a screenshot if you have one.',
+        content:
+          `✅ Session marked as completed${result ? ` (${result.durationMinutes}m)` : ''}! ` +
+          (interaction.guildId ? 'Use `/upload` to add a screenshot if you have one.' : ''),
       });
     } else if (action === 'stop') {
-      await completeSession(
+      const result = await completeSession(
         interaction.client,
-        interaction.guildId,
+        guildId,
         interaction.user.id,
-        interaction.user.username,
+        getInteractionDisplayName(interaction),
         'stopped'
       );
       await interaction.editReply({
-        content: '⏹️ Session marked as stopped (unfinished).',
+        content: `⏹️ Session marked as stopped (unfinished)${result ? ` (${result.durationMinutes}m)` : ''}.`,
       });
     } else if (action === 'break') {
-      // Calculate focus duration since last break (or session start)
-      const db = getDb();
-      const lastBreak: any = await new Promise((resolve, reject) => {
-        db.get(
-          'SELECT end_time FROM breaks WHERE user_id = ? AND start_time > ? AND end_time IS NOT NULL ORDER BY start_time DESC LIMIT 1',
-          [interaction.user.id, session.join_time],
-          (err, row) => {
-            if (err) reject(err);
-            else resolve(row);
-          }
-        );
-      });
+      const lastBreak = await dbGet<{ end_time?: string }>(
+        db,
+        'SELECT end_time FROM breaks WHERE user_id = ? AND start_time > ? AND end_time IS NOT NULL ORDER BY start_time DESC LIMIT 1',
+        [interaction.user.id, session.join_time]
+      );
 
       const focusStartTime = lastBreak?.end_time ? new Date(lastBreak.end_time) : new Date(session.join_time);
-      const focusDuration = Math.floor((Date.now() - focusStartTime.getTime()) / (1000 * 60));
+      const focusDuration = Math.max(0, Math.floor((Date.now() - focusStartTime.getTime()) / (1000 * 60)));
       const shortBreak = Math.max(1, Math.floor(focusDuration * 0.2));
       const longBreak = Math.max(2, Math.floor(focusDuration * 0.6));
 
-      // Build options array, avoiding duplicates
-      const options = [];
-      
-      // Add short break if valid
-      if (shortBreak > 0) {
-        options.push({
-          label: `Short Break (${shortBreak} min)`,
-          description: '20% of your focus time (Flowmodoro)',
-          value: `short_${shortBreak}`,
-        });
-      }
-      
-      // Add long break if different from short break
-      if (longBreak > 0 && longBreak !== shortBreak) {
+      const options: Array<{ label: string; description: string; value: string }> = [];
+      options.push({
+        label: `Short Break (${shortBreak} min)`,
+        description: '20% of your focus time (Flowmodoro)',
+        value: `short_${shortBreak}`,
+      });
+      if (longBreak !== shortBreak) {
         options.push({
           label: `Long Break (${longBreak} min)`,
           description: '60% of your focus time (Flowmodoro)',
           value: `long_${longBreak}`,
         });
       }
-      
-      // Always add custom option
       options.push({
         label: 'Custom Duration',
         description: 'Choose your own break time',
         value: 'custom',
       });
 
-      // Show Flowmodoro break options directly
-      const row = new ActionRowBuilder<StringSelectMenuBuilder>()
-        .addComponents(
-          new StringSelectMenuBuilder()
-            .setCustomId('break_duration')
-            .setPlaceholder('Select break duration')
-            .addOptions(options)
-        );
+      const row = new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(
+        new StringSelectMenuBuilder()
+          .setCustomId('break_duration')
+          .setPlaceholder('Select break duration')
+          .addOptions(options)
+      );
 
       await interaction.editReply({
         content: `☕ **Break Time!**\n\nYou focused for **${focusDuration} minutes**. Choose your break duration:`,
@@ -182,14 +220,9 @@ async function handleSessionButton(interaction: any): Promise<void> {
     console.error('Error handling session button:', error);
     try {
       if (interaction.deferred || interaction.replied) {
-        await interaction.editReply({
-          content: '❌ An error occurred.',
-        });
+        await interaction.editReply({ content: '❌ An error occurred.' });
       } else {
-        await interaction.reply({
-          content: '❌ An error occurred.',
-          ephemeral: true,
-        });
+        await interaction.reply({ content: '❌ An error occurred.', flags: MessageFlags.Ephemeral });
       }
     } catch (replyError) {
       console.error('Failed to send error message:', replyError);
@@ -199,72 +232,59 @@ async function handleSessionButton(interaction: any): Promise<void> {
 
 async function handleCustomBreakModal(interaction: any): Promise<void> {
   try {
-    const breakMinutes = parseInt(interaction.fields.getTextInputValue('break_minutes'));
+    const breakMinutes = parseInt(interaction.fields.getTextInputValue('break_minutes'), 10);
 
     if (isNaN(breakMinutes) || breakMinutes <= 0 || breakMinutes > 999) {
       await interaction.reply({
         content: '❌ Please enter a valid number between 1 and 999 minutes.',
-        ephemeral: true,
+        flags: MessageFlags.Ephemeral,
       });
+      return;
+    }
+
+    if (!interaction.guildId && interaction.guild) {
+      await interaction.reply({ content: '❌ This can only be used in a server.', flags: MessageFlags.Ephemeral });
       return;
     }
 
     const userId = interaction.user.id;
-    const userName = interaction.user.username;
-
-    // Get active session
+    const userName = getInteractionDisplayName(interaction);
     const db = getDb();
-    const session: any = await new Promise((resolve, reject) => {
-      db.get(
-        'SELECT * FROM sessions WHERE user_id = ? AND leave_time IS NULL ORDER BY join_time DESC LIMIT 1',
-        [userId],
-        (err, row) => {
-          if (err) reject(err);
-          else resolve(row);
-        }
-      );
-    });
+
+    const session = await dbGet<any>(
+      db,
+      'SELECT * FROM sessions WHERE user_id = ? AND leave_time IS NULL ORDER BY join_time DESC LIMIT 1',
+      [userId]
+    );
 
     if (!session) {
-      await interaction.reply({
-        content: '❌ No active session found!',
-        ephemeral: true,
-      });
+      await interaction.reply({ content: '❌ No active session found!', flags: MessageFlags.Ephemeral });
       return;
     }
 
-    // Calculate focus duration since last break (or session start)
-    const lastBreak: any = await new Promise((resolve, reject) => {
-      db.get(
-        'SELECT end_time FROM breaks WHERE user_id = ? AND start_time > ? AND end_time IS NOT NULL ORDER BY start_time DESC LIMIT 1',
-        [userId, session.join_time],
-        (err, row) => {
-          if (err) reject(err);
-          else resolve(row);
-        }
-      );
-    });
+    const lastBreak = await dbGet<{ end_time?: string }>(
+      db,
+      'SELECT end_time FROM breaks WHERE user_id = ? AND start_time > ? AND end_time IS NOT NULL ORDER BY start_time DESC LIMIT 1',
+      [userId, session.join_time]
+    );
 
     const focusStartTime = lastBreak?.end_time ? new Date(lastBreak.end_time) : new Date(session.join_time);
-    const focusDuration = Math.floor((Date.now() - focusStartTime.getTime()) / (1000 * 60));
+    const focusDuration = Math.max(0, Math.floor((Date.now() - focusStartTime.getTime()) / (1000 * 60)));
 
-    // Import required functions
-    const { logBreakStart, logSessionEnd } = require('../database/queries');
-    const { EmbedBuilder } = require('discord.js');
-
-    // Log the break start
-    await logBreakStart(userId, userName, focusDuration, breakMinutes, 'custom');
-
-    // End the current session with 'break' completion type
-    await logSessionEnd(userId);
-
-    const breakEndTime = new Date();
-    breakEndTime.setMinutes(breakEndTime.getMinutes() + breakMinutes);
+    const breakEndTime = await startBreak(
+      interaction.client,
+      session.guild_id || interaction.guildId || 'dm',
+      userId,
+      userName,
+      focusDuration,
+      breakMinutes,
+      'custom'
+    );
 
     const embed = new EmbedBuilder()
       .setColor(0x5865f2)
       .setTitle('☕ Break Started')
-      .setDescription(`Enjoy your custom break!`)
+      .setDescription('Enjoy your custom break!')
       .addFields(
         { name: '⏱️ Focus Duration', value: `${focusDuration} minutes`, inline: true },
         { name: '☕ Break Duration', value: `${breakMinutes} minutes`, inline: true },
@@ -273,18 +293,14 @@ async function handleCustomBreakModal(interaction: any): Promise<void> {
       .setFooter({ text: 'Return to the voice channel before time runs out!' })
       .setTimestamp();
 
-    await interaction.reply({
-      embeds: [embed],
-      ephemeral: false,
-    });
-
+    await interaction.reply({ embeds: [embed] });
   } catch (error) {
     console.error('Error handling custom break modal:', error);
     if (!interaction.replied && !interaction.deferred) {
       await interaction.reply({
         content: '❌ An error occurred while starting your break.',
-        ephemeral: true,
-      });
+        flags: MessageFlags.Ephemeral,
+      }).catch(() => undefined);
     }
   }
 }
@@ -292,91 +308,82 @@ async function handleCustomBreakModal(interaction: any): Promise<void> {
 async function handleTaskSelection(interaction: any): Promise<void> {
   try {
     const userId = interaction.user.id;
-    const selectedValue = interaction.values[0];
-    
-    // Parse value: "eventId|taskName|startTime"
-    const [taskId, taskName, taskStartTime] = selectedValue.split('|');
+    const guildId = interaction.guildId as string | undefined;
+    const selectedValue: string = interaction.values[0];
 
-    // Update active session with task info
-    const db = getDb();
-    const session: any = await new Promise((resolve, reject) => {
-      db.get(
-        'SELECT * FROM sessions WHERE user_id = ? AND leave_time IS NULL',
-        [userId],
-        (err, row) => {
-          if (err) reject(err);
-          else resolve(row);
-        }
-      );
-    });
+    // New format: "<eventId>|<epochMs>|<taskName>"
+    // Legacy format: "<eventId>|<taskName>|<isoStart>"
+    const parts = selectedValue.split('|');
+    let taskId: string;
+    let taskName: string;
+    let startMs: number;
 
-    if (!session) {
+    if (parts.length >= 3 && /^\d+$/.test(parts[1])) {
+      taskId = parts[0];
+      startMs = parseInt(parts[1], 10);
+      taskName = parts.slice(2).join('|');
+    } else if (parts.length >= 3) {
+      taskId = parts[0];
+      taskName = parts[1];
+      startMs = Date.parse(parts.slice(2).join('|'));
+    } else {
+      taskId = parts[0] || '';
+      taskName = parts[1] || 'Untitled';
+      startMs = NaN;
+    }
+
+    if (!taskId || !Number.isFinite(startMs)) {
       await interaction.update({
-        content: '❌ No active session found!',
+        content: '❌ This task list is outdated. Please run `/link` again.',
         components: [],
       });
       return;
     }
 
-    await new Promise((resolve, reject) => {
-      db.run(
-        `UPDATE sessions 
-         SET task_id = ?, task_name = ?, task_start_time = ?
-         WHERE id = ?`,
-        [taskId, taskName, taskStartTime, session.id],
-        (err) => {
-          if (err) reject(err);
-          else resolve(null);
-        }
-      );
-    });
+    const db = getDb();
+    const session = await dbGet<any>(
+      db,
+      'SELECT * FROM sessions WHERE user_id = ? AND leave_time IS NULL ORDER BY join_time DESC LIMIT 1',
+      [userId]
+    );
 
-    const startTime = new Date(taskStartTime);
-    const timeStr = startTime.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+    if (!session) {
+      await interaction.update({ content: '❌ No active session found!', components: [] });
+      return;
+    }
+
+    const taskStartISO = new Date(startMs).toISOString();
+    await dbRun(
+      db,
+      `UPDATE sessions
+       SET task_id = ?, task_name = ?, task_start_time = ?
+       WHERE id = ?`,
+      [taskId, taskName, taskStartISO, session.id]
+    );
+
+    const timezone = await getUserTimeZone(userId, guildId);
+    const timeStr = formatTimeInTimeZone(new Date(startMs), timezone);
 
     await interaction.update({
       content: `✅ **Task Linked!**\n\nYour session is now associated with:\n📋 **${taskName}**\n🕐 Scheduled for ${timeStr}`,
       components: [],
     });
 
-    // Update the session message to show the task
-    if (session.log_message_id && interaction.guildId) {
+    // Update the session log message to show the linked task
+    if (session.log_message_id && guildId) {
       try {
-        const { loadConfig } = require('../utils/timeUtils');
-        const config = loadConfig();
-        const guildConfig = config.guilds[interaction.guildId];
-        
-        if (guildConfig?.logChannelId) {
-          const logChannel = interaction.guild.channels.cache.get(guildConfig.logChannelId);
-          if (logChannel && 'messages' in logChannel) {
-            const message = await logChannel.messages.fetch(session.log_message_id);
-            if (message && message.embeds[0]) {
-              const { EmbedBuilder } = require('discord.js');
-              const embed = EmbedBuilder.from(message.embeds[0]);
-              
-              // Update or add task field
-              const existingFields = embed.data.fields || [];
-              const taskFieldIndex = existingFields.findIndex((f: any) => f.name === '📋 Current Task');
-              
-              if (taskFieldIndex >= 0) {
-                existingFields[taskFieldIndex] = {
-                  name: '📋 Current Task',
-                  value: `${taskName} (${timeStr})`,
-                  inline: false
-                };
-              } else {
-                existingFields.push({
-                  name: '📋 Current Task',
-                  value: `${taskName} (${timeStr})`,
-                  inline: false
-                });
-              }
-              
-              embed.setFields(existingFields);
-              await message.edit({ embeds: [embed] });
-            }
-          }
-        }
+        await updateSessionLogMessage(interaction.client, guildId, session, embed => {
+          const existingFields = embed.data.fields || [];
+          const taskFieldIndex = existingFields.findIndex((f: any) => f.name === '📋 Current Task');
+          const taskField = {
+            name: '📋 Current Task',
+            value: `${taskName} (${timeStr})`,
+            inline: false,
+          };
+          if (taskFieldIndex >= 0) existingFields[taskFieldIndex] = taskField;
+          else existingFields.push(taskField);
+          embed.setFields(existingFields);
+        });
       } catch (error) {
         console.error('Error updating session message:', error);
       }
@@ -388,7 +395,7 @@ async function handleTaskSelection(interaction: any): Promise<void> {
     if (!interaction.replied && !interaction.deferred) {
       await interaction.reply({
         content: '❌ An error occurred while linking the task.',
-        ephemeral: true,
+        flags: MessageFlags.Ephemeral,
       });
     }
   }

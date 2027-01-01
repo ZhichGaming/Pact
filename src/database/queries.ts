@@ -16,19 +16,25 @@ export function logSessionStart(userId: string, userName: string): Promise<numbe
   });
 }
 
-// Log voice session end
+/**
+ * End the active session (used when a Flowmodoro break starts).
+ * Note: active sessions have leave_time NULL (and completion_type NULL), so the
+ * previous `completion_type IS NOT NULL` filter matched nothing and sessions
+ * were never actually closed.
+ */
 export function logSessionEnd(userId: string): Promise<number> {
   const db = getDb();
   return new Promise((resolve, reject) => {
     const now = new Date().toISOString();
     db.run(
-      `UPDATE sessions 
+      `UPDATE sessions
        SET leave_time = ?,
-           duration_minutes = CAST((julianday(?) - julianday(join_time)) * 24 * 60 AS INTEGER)
+           duration_minutes = MAX(0, CAST((julianday(?) - julianday(join_time)) * 24 * 60 AS INTEGER)),
+           completion_type = COALESCE(completion_type, 'break')
        WHERE id = (
-         SELECT id FROM sessions 
-         WHERE user_id = ? AND leave_time IS NULL AND completion_type IS NOT NULL
-         ORDER BY join_time DESC 
+         SELECT id FROM sessions
+         WHERE user_id = ? AND leave_time IS NULL
+         ORDER BY join_time DESC
          LIMIT 1
        )`,
       [now, now, userId],
@@ -82,12 +88,12 @@ export function logBreakEnd(userId: string, returnedOnTime: boolean): Promise<nu
   return new Promise((resolve, reject) => {
     const now = new Date().toISOString();
     db.run(
-      `UPDATE breaks 
-       SET end_time = ?, returned_on_time = ?
+      `UPDATE breaks
+       SET end_time = ?, returned_on_time = ?, reason_pending = 0
        WHERE id = (
-         SELECT id FROM breaks 
-         WHERE user_id = ? AND end_time IS NULL 
-         ORDER BY start_time DESC 
+         SELECT id FROM breaks
+         WHERE user_id = ? AND end_time IS NULL
+         ORDER BY start_time DESC
          LIMIT 1
        )`,
       [now, returnedOnTime ? 1 : 0, userId],
@@ -119,12 +125,12 @@ export function getUserStats(userId: string): Promise<UserStatsQuery> {
   const db = getDb();
   return new Promise((resolve, reject) => {
     db.get(
-      `SELECT 
+      `SELECT
         COUNT(*) as total_sessions,
-        SUM(duration_minutes) as total_minutes,
-        AVG(duration_minutes) as avg_session_minutes,
-        SUM(CASE WHEN completed = 1 THEN 1 ELSE 0 END) as completed_sessions
-       FROM sessions 
+        COALESCE(SUM(duration_minutes), 0) as total_minutes,
+        COALESCE(AVG(duration_minutes), 0) as avg_session_minutes,
+        COALESCE(SUM(CASE WHEN completed = 1 THEN 1 ELSE 0 END), 0) as completed_sessions
+       FROM sessions
        WHERE user_id = ? AND leave_time IS NOT NULL`,
       [userId],
       (err, row: UserStatsQuery) => {
@@ -148,4 +154,55 @@ export function getRecentSessions(userId: string, limit: number = 10): Promise<V
       }
     );
   });
+}
+
+export interface InvalidSessionCleanupResult {
+  deletedCompleted: number;
+  deletedStale: number;
+}
+
+/**
+ * Delete completed sessions outside [minMinutes, maxMinutes] (both inclusive
+ * are kept) and stale still-open sessions older than maxMinutes (e.g. the bot
+ * missed the leave event / AFK bug).
+ */
+export async function deleteInvalidSessions(
+  minMinutes: number,
+  maxMinutes: number
+): Promise<InvalidSessionCleanupResult> {
+  const db = getDb();
+  const staleCutoff = new Date(Date.now() - maxMinutes * 60 * 1000).toISOString();
+
+  const run = (sql: string, params: any[]) =>
+    new Promise<number>((resolve, reject) => {
+      db.run(sql, params, function (err) {
+        if (err) reject(err);
+        else resolve(this.changes);
+      });
+    });
+
+  // Normalize any completed rows missing a duration first.
+  await run(
+    `UPDATE sessions
+     SET duration_minutes = MAX(0, CAST((julianday(leave_time) - julianday(join_time)) * 24 * 60 AS INTEGER))
+     WHERE leave_time IS NOT NULL AND duration_minutes IS NULL`,
+    []
+  );
+
+  const deletedCompleted = await run(
+    `DELETE FROM sessions
+     WHERE leave_time IS NOT NULL
+       AND duration_minutes IS NOT NULL
+       AND (duration_minutes < ? OR duration_minutes > ?)`,
+    [minMinutes, maxMinutes]
+  );
+
+  const deletedStale = await run(
+    `DELETE FROM sessions
+     WHERE leave_time IS NULL
+       AND datetime(join_time) < datetime(?)`,
+    [staleCutoff]
+  );
+
+  return { deletedCompleted, deletedStale };
 }

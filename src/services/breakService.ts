@@ -1,24 +1,69 @@
-import { StringSelectMenuInteraction, EmbedBuilder, ModalBuilder, TextInputBuilder, TextInputStyle, ActionRowBuilder } from 'discord.js';
-import { logBreakStart, logSessionEnd } from '../database/queries';
+import {
+  StringSelectMenuInteraction,
+  EmbedBuilder,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle,
+  ActionRowBuilder,
+  Client,
+  MessageFlags,
+} from 'discord.js';
+import { getDb } from '../database/db';
+import { dbGet } from '../database/helpers';
+import { logBreakStart } from '../database/queries';
+import { cancelSessionTimeout, scheduleBreakEnd, updateBreakStatus } from './sessionService';
+import { getInteractionDisplayName } from '../utils/userNames';
+import { buildTextInput } from '../utils/discordComponents';
+import { promptBreakReason } from './breakReasonService';
+
+/**
+ * Shared break-start flow used by both the select menu and the custom modal.
+ * Logs the break, keeps the current focus session open, cancels pending
+ * session timeouts and schedules the break reminder/timeout.
+ */
+export async function startBreak(
+  client: Client,
+  guildId: string,
+  userId: string,
+  userName: string,
+  focusDuration: number,
+  breakDuration: number,
+  breakType: string
+): Promise<Date> {
+  await logBreakStart(userId, userName, focusDuration, breakDuration, breakType);
+
+  const breakEndTime = new Date(Date.now() + breakDuration * 60 * 1000);
+  cancelSessionTimeout(guildId, userId);
+
+  await updateBreakStatus(client, guildId, userId, breakDuration, breakEndTime);
+  scheduleBreakEnd(client, guildId, userId, userName, breakDuration);
+  // Don't block the interaction reply on the reason prompt.
+  void promptBreakReason(client, guildId, userId).catch(error =>
+    console.error('Error prompting for break reason:', error)
+  );
+
+  return breakEndTime;
+}
 
 export async function handleBreakSelection(interaction: StringSelectMenuInteraction): Promise<void> {
   try {
     const selectedValue = interaction.values[0];
 
-    // Check if custom duration was selected
-    if (selectedValue === 'custom') {
+    // Custom duration (both "custom" and legacy "custom_<focus>" values)
+    if (selectedValue === 'custom' || selectedValue.startsWith('custom_')) {
       const modal = new ModalBuilder()
         .setCustomId('custom_break_modal')
         .setTitle('Custom Break Duration');
 
-      const durationInput = new TextInputBuilder()
-        .setCustomId('break_minutes')
-        .setLabel('How many minutes do you need?')
-        .setStyle(TextInputStyle.Short)
-        .setPlaceholder('Enter number of minutes (e.g., 15)')
-        .setRequired(true)
-        .setMinLength(1)
-        .setMaxLength(3);
+      const durationInput = buildTextInput({
+        id: 'break_minutes',
+        label: 'How many minutes do you need?',
+        style: TextInputStyle.Short,
+        placeholder: 'Enter number of minutes (e.g., 15)',
+        required: true,
+        minLength: 1,
+        maxLength: 3,
+      });
 
       const row = new ActionRowBuilder<TextInputBuilder>().addComponents(durationInput);
       modal.addComponents(row);
@@ -27,68 +72,63 @@ export async function handleBreakSelection(interaction: StringSelectMenuInteract
       return;
     }
 
-    // Parse the break duration from value (format: "short_5" or "long_15")
+    // Support both "short_5" and legacy "short_<focus>_5" value formats
     const parts = selectedValue.split('_');
-    const breakType = parts[0]; // 'short' or 'long'
-    const breakDuration = parseInt(parts[1]);
-    
-    if (isNaN(breakDuration) || breakDuration <= 0) {
+    const breakType = parts[0];
+    const durationPart = parts.length >= 3 ? parts[2] : parts[1];
+    const breakDuration = parseInt(durationPart, 10);
+
+    if (
+      (breakType !== 'short' && breakType !== 'long') ||
+      isNaN(breakDuration) ||
+      breakDuration <= 0 ||
+      breakDuration > 999
+    ) {
       await interaction.reply({
         content: '❌ Invalid break duration!',
-        ephemeral: true,
+        flags: MessageFlags.Ephemeral,
       });
       return;
     }
 
     const userId = interaction.user.id;
-    const userName = interaction.user.username;
+    const userName = getInteractionDisplayName(interaction);
 
-    // Calculate focus duration from the current session
-    const { getDb } = require('../database/db');
     const db = getDb();
-    
-    const session: any = await new Promise((resolve, reject) => {
-      db.get(
-        'SELECT * FROM sessions WHERE user_id = ? AND leave_time IS NULL ORDER BY join_time DESC LIMIT 1',
-        [userId],
-        (err: Error, row: any) => {
-          if (err) reject(err);
-          else resolve(row);
-        }
-      );
-    });
+    const session = await dbGet<any>(
+      db,
+      'SELECT * FROM sessions WHERE user_id = ? AND leave_time IS NULL ORDER BY join_time DESC LIMIT 1',
+      [userId]
+    );
 
     if (!session) {
       await interaction.reply({
         content: '❌ No active session found!',
-        ephemeral: true,
+        flags: MessageFlags.Ephemeral,
       });
       return;
     }
 
-    // Calculate focus duration since last break (or session start)
-    const lastBreak: any = await new Promise((resolve, reject) => {
-      db.get(
-        'SELECT end_time FROM breaks WHERE user_id = ? AND start_time > ? AND end_time IS NOT NULL ORDER BY start_time DESC LIMIT 1',
-        [userId, session.join_time],
-        (err: Error, row: any) => {
-          if (err) reject(err);
-          else resolve(row);
-        }
-      );
-    });
+    const guildId = session.guild_id || interaction.guildId || 'dm';
+
+    const lastBreak = await dbGet<{ end_time?: string }>(
+      db,
+      'SELECT end_time FROM breaks WHERE user_id = ? AND start_time > ? AND end_time IS NOT NULL ORDER BY start_time DESC LIMIT 1',
+      [userId, session.join_time]
+    );
 
     const focusStartTime = lastBreak?.end_time ? new Date(lastBreak.end_time) : new Date(session.join_time);
-    const focusDuration = Math.floor((Date.now() - focusStartTime.getTime()) / (1000 * 60));
+    const focusDuration = Math.max(0, Math.floor((Date.now() - focusStartTime.getTime()) / (1000 * 60)));
 
-    // Log the break start
-    await logBreakStart(userId, userName, focusDuration, breakDuration, breakType);
-
-    // End the current session with 'break' completion type
-    await logSessionEnd(userId);
-
-    const breakEndTime = new Date();
-    breakEndTime.setMinutes(breakEndTime.getMinutes() + breakDuration);
+    const breakEndTime = await startBreak(
+      interaction.client,
+      guildId,
+      userId,
+      userName,
+      focusDuration,
+      breakDuration,
+      breakType
+    );
 
     const embed = new EmbedBuilder()
       .setColor(0x5865f2)
@@ -106,62 +146,13 @@ export async function handleBreakSelection(interaction: StringSelectMenuInteract
       embeds: [embed],
       components: [],
     });
-
-    // Update session embed with break status
-    const { updateBreakStatus, scheduleBreakEnd } = require('./sessionService');
-    await updateBreakStatus(interaction.client, interaction.guildId!, userId, breakDuration, breakEndTime);
-    
-    // Schedule break end reminder and timeout
-    scheduleBreakEnd(interaction.client, interaction.guildId!, userId, userName, breakDuration);
   } catch (error) {
     console.error('Error handling break selection:', error);
     if (!interaction.replied && !interaction.deferred) {
       await interaction.reply({
         content: '❌ An error occurred while starting your break.',
-        ephemeral: true,
-      });
+        flags: MessageFlags.Ephemeral,
+      }).catch(() => undefined);
     }
   }
-}
-
-function scheduleBreakReminder(
-  interaction: StringSelectMenuInteraction,
-  userId: string,
-  breakDuration: number
-): void {
-  // Add 4 minutes grace period
-  const reminderTime = (breakDuration + 4) * 60 * 1000;
-
-  setTimeout(async () => {
-    try {
-      if (!interaction.guildId) return;
-
-      // Load config
-      const configPath = require('path').join(__dirname, '..', '..', 'config.json');
-      let config;
-      try {
-        config = JSON.parse(require('fs').readFileSync(configPath, 'utf-8'));
-      } catch (error) {
-        console.error('Error loading config:', error);
-        return;
-      }
-
-      const guildConfig = config.guilds[interaction.guildId];
-      if (!guildConfig || !guildConfig.voiceChannelId) return;
-
-      // Check if user is back in voice channel
-      const member = interaction.guild?.members.cache.get(userId);
-      const voiceChannel = member?.voice.channel;
-
-      if (!voiceChannel || voiceChannel.id !== guildConfig.voiceChannelId) {
-        // User is not back, send reminder
-        const channel = interaction.channel;
-        if (channel && channel.isTextBased() && 'send' in channel) {
-          await channel.send(`⚠️ <@${userId}> Your break time is up! Please return to the focus channel.`);
-        }
-      }
-    } catch (error) {
-      console.error('Error sending break reminder:', error);
-    }
-  }, reminderTime);
 }
